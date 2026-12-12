@@ -72,8 +72,9 @@ how it was found (`detectionMethod`).
 - CDK construct source. L1 (`new ec2.CfnInstance(...)`) resolves to the exact CFN type; L2 imports (`aws-cdk-lib/aws-<svc>`) give the service and its primary type. It pulls config out of both, so you don't have to synth first.
 - Terraform (`aws_*` resource and data blocks).
 - SDK dependency manifests: `package.json`, `requirements.txt`/`pyproject`, `pom.xml`/`build.gradle`, `go.mod`.
-- SDK call sites: TS v3 Command classes, boto3, Java `model.*Request`, Go SDK methods.
-- IAM policy actions: `"Action": ["dynamodb:Query", "s3:GetObject"]` becomes API operations. That's a statement of intent, not proof the call runs.
+- SDK call sites: TS v3 Command classes, boto3, Java `model.*Request`, Go SDK methods (both `aws-sdk-go` v1 and `aws-sdk-go-v2`).
+- IAM policy actions: `"Action": ["dynamodb:Query", "s3:GetObject"]` becomes API operations, in TypeScript, Python and Go alike. That's a statement of intent, not proof the call runs.
+- Vendored Go code (`vendor/`) is skipped, with one exception: the module paths listed in `VENDOR_ALLOW_PATHS` in `detect.py`. Add an entry only when the vendored module *is* the component's own AWS implementation rather than a dependency it happens to ship — the OpenShift image registry is the motivating case, as its entire S3 driver lives under `vendor/`. Keep entries narrow. The full AWS SDK is vendored too, and a prefix broad enough to reach it reports every service and operation AWS has.
 
 ### Config it pulls out
 
@@ -150,5 +151,7 @@ detected capability inventory, no source code and no file contents. Skip it with
 ## Notes and limits
 
 - Feature-level detection (like "Lambda SnapStart") is out of scope. That needs semantic reasoning about config.
+- Test code is scanned and is not distinguished from production code. This is deliberate, but it means a component can look like it uses an API that only its test harness touches — the OpenShift ingress operator's EC2 operations all come from `test/e2e/`, not from the operator. Check the `evidenceLocations` paths before concluding a component really needs an operation.
+- IAM actions are read wherever they appear, including inside comments. A commented-out policy document still reports its actions, which is usually what you want (it documents required permissions) but is not evidence of a call site.
 - CDK source works without `cdk synth`: L1 constructs resolve to exact CFN types and config gets pulled out, with enum/builder expressions kept verbatim. Synth is optional and just gives you cleaner resolved values (`t3.micro` instead of the enum). When both source and synth are present, the tool unions them.
 - It reads code statically, so it reports what the code can use, not a trace of what actually ran. For that, feed it CloudTrail logs.

@@ -46,6 +46,26 @@ SKIP_DIRS = {
 # CFN source. It is walked explicitly (see collect_files).
 SYNTH_DIR = "cdk.out"
 
+VENDOR_DIR = "vendor"
+
+# Vendored modules that ARE a component's own AWS implementation rather than a
+# third-party dependency, so skipping them would drop the component's only AWS
+# code. Curated, must stay accurate — keep it short and justified.
+#
+# Entries are module paths exactly as they appear UNDER vendor/, which is the
+# upstream path even when go.mod `replace`s the module with a fork (the OpenShift
+# image-registry vendors its storage driver as
+# github.com/distribution/distribution/v3 while replacing it with
+# github.com/openshift/docker-distribution/v3).
+#
+# This prefix covers both AWS-touching subtrees of that driver -- s3-aws and
+# middleware/cloudfront. Do NOT broaden an entry to a whole vendor tree: the full
+# AWS SDK is vendored too, and scanning it reports every service and operation
+# that exists.
+VENDOR_ALLOW_PATHS = (
+    "github.com/distribution/distribution/v3/registry/storage/driver",
+)
+
 # The detector's own source and bundled data. When a user scans the folder the
 # detector lives in (e.g. a demo run from inside the repo), its example strings
 # (`boto3.client("dynamodb")` in parser patterns) would be misread as real
@@ -1049,9 +1069,11 @@ _JS_CDK_RE = re.compile(r'"(?:aws-cdk-lib|@aws-cdk/aws-([a-z0-9-]+))"')
 # Java: software.amazon.awssdk:<service> (v2) is per-service.
 _JAVA_V2_ARTIFACT_RE = re.compile(
     r'software\.amazon\.awssdk[:\s"\']+([a-z0-9-]+)')
-# Go: github.com/aws/aws-sdk-go-v2/service/<service> is per-service.
+# Go: github.com/aws/aws-sdk-go[-v2]/service/<service> is per-service. Both SDK
+# generations are matched -- several components are still on v1, and matching v2
+# only made them look like they used no AWS service at all.
 _GO_SDK_RE = re.compile(
-    r'github\.com/aws/aws-sdk-go-v2/service/([a-z0-9]+)')
+    r'github\.com/aws/aws-sdk-go(?:-v2)?/service/([a-z0-9]+)')
 
 # Wrapper libraries -> the AWS service they imply (the deterministic version of
 # the wrapper -> service inference; curated, must stay accurate).
@@ -1329,29 +1351,130 @@ def parse_java_callsites(text, rel_path):
     return detections
 
 
-# Go v2 import path -> service; client method calls -> operations.
+# Go import path -> service; client method calls -> operations. Matches SDK v1
+# (aws-sdk-go) and v2 (aws-sdk-go-v2) alike; the bundled universe resolves the v1
+# short names (`elb`, `elbv2`) on its own, so no extra name map is needed.
 _GO_SERVICE_IMPORT_RE = re.compile(
-    r"github\.com/aws/aws-sdk-go-v2/service/([a-z0-9]+)")
+    r"github\.com/aws/aws-sdk-go(?:-v2)?/service/([a-z0-9]+)")
 _GO_METHOD_RE = re.compile(r"\.([A-Z][A-Za-z0-9]+)\s*\(")
+# Identifier immediately left of a matched `.Op(`, i.e. the call's receiver.
+_GO_RECEIVER_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)$")
+# An import line with its optional alias, so `elbv2 ".../service/
+# elasticloadbalancingv2"` can bind `elbv2.NewFromConfig(...)` to the service its
+# PATH names rather than to the local spelling. The closing quote right after the
+# service segment is deliberate: it keeps aliased SUBpackages out (`tagtypes
+# ".../service/resourcegroupstaggingapi/types"` holds types, not a constructor,
+# so mapping its alias to the service would attribute the wrong calls).
+_GO_IMPORT_ALIAS_RE = re.compile(
+    r'^\s*(?:([A-Za-z_][A-Za-z0-9_]*)\s+)?"github\.com/aws/aws-sdk-go(?:-v2)?'
+    r'/service/([a-z0-9]+)"', re.M)
+# `svc := route53.NewFromConfig(cfg)` (v2) / `svc := elb.New(sess)` (v1) binds a
+# local variable to a service package, which attributes `svc.Op(` exactly. The
+# package slot accepts any identifier because it may be an alias; what keeps a
+# non-AWS `x := mux.NewRouter()` out is the lookup against the import map.
+_GO_CLIENT_BIND_RE = re.compile(
+    r"\b([A-Za-z_][A-Za-z0-9_]*)\s*:?=\s*([A-Za-z_][A-Za-z0-9_]*)"
+    r"\.New(?:FromConfig)?\s*\(")
+# SDK v1 wraps every real operation in convenience variants, and v2 generates
+# paginator constructors. None of these are real operation names.
+_GO_OP_SUFFIXES = ("PagesWithContext", "WithContext", "Pages", "Request")
+
+
+def _normalize_go_op(op):
+    """Strip SDK v1/v2 convenience wrappers from an operation name.
+
+    SDK v1 generates `OpPages`, `OpWithContext`, `OpPagesWithContext`,
+    `OpRequest` for each real operation. SDK v2 generates `NewOpPaginator`.
+    None of these are real operation names, so the universe lookup rejects them.
+    Strip the decoration and return the base name so it can be retried.
+
+    Returns the stripped name, or None when nothing was stripped.
+    """
+    for suffix in _GO_OP_SUFFIXES:          # longest first
+        if op.endswith(suffix) and len(op) > len(suffix):
+            return op[:-len(suffix)]
+    # SDK v2 paginator: NewListObjectsV2Paginator -> ListObjectsV2
+    if op.startswith("New") and op.endswith("Paginator") and len(op) > 12:
+        return op[3:-9]
+    return None
+
+
+def _go_op_owners(op, service_ids):
+    """Which of the file's imported services own *op* according to the universe?
+
+    Returns a list of (service_id, confidence) tuples. Empty when the universe
+    is unavailable or no imported service owns the op.
+    """
+    if _UNIVERSE_OPS is None:
+        return []
+    op_low = op.lower()
+    owners = []
+    for svc in service_ids:
+        # resolve_service_id -> canonical serviceId so we can index _UNIVERSE_OPS
+        canon = resolve_service_id(svc)
+        if canon and op_low in _UNIVERSE_OPS.get(canon, ()):
+            owners.append(svc)
+    if len(owners) == 1:
+        return [(owners[0], "medium")]
+    elif len(owners) > 1:
+        return [(s, "low") for s in owners]
+    return []
 
 
 def parse_go_callsites(text, rel_path):
-    """Go SDK v2: derive the service(s) from the import path(s), then treat
-    PascalCase client method calls as operations attributed to that service.
-    When exactly one AWS service is imported in the file, attribution is
-    unambiguous (high); with multiple, we still emit the op but at medium and
-    without a definitive owning service."""
+    """Go SDK v1/v2: derive the service(s) from import paths, then attribute
+    PascalCase client method calls as operations.
+
+    Attribution strategy (from most to least precise):
+      1. Receiver binding — `svc := route53.NewFromConfig(cfg)` lets us attribute
+         `svc.ListHostedZones(` to route53 at HIGH confidence. Import aliases are
+         resolved, so an `elbv2 ".../elasticloadbalancingv2"` client binds too.
+      2. Universe intersection — look up the method name in the bundled catalogue
+         for each imported service. Exactly-one-service match → MEDIUM; several
+         services own the same name → LOW (one detection per owner).
+      3. Op-name normalisation — strip SDK v1/v2 wrapper suffixes (Pages,
+         WithContext, etc.) and retry the intersection.
+
+    Without the universe data file there is nothing to intersect against, so
+    step 2 is skipped and attribution falls back to the original behaviour:
+    emit only when the file imports a single service, at medium. Step 1 still
+    applies — a bound receiver names its service outright and needs no
+    catalogue — so an offline scan loses nothing it used to find.
+    """
     services = [m.group(1) for m in _GO_SERVICE_IMPORT_RE.finditer(text)]
     detections = []
     if not services:
         return detections
     uniq_services = sorted(set(services))
-    sole = uniq_services[0] if len(uniq_services) == 1 else ""
+    single_import = len(uniq_services) == 1
+
     # Service axis for each imported service.
     for svc in uniq_services:
         detections.append(Detection(
             "service", sdk_service_display(svc), svc, rel_path, 1,
             "sdk-go", "high"))
+
+    have_universe = _load_universe()
+
+    # --- Phase 1: receiver binding ---
+    # `svc := route53.NewFromConfig(cfg)` or `svc := elb.New(sess)` binds the
+    # local variable to a service package. The package spelling at the call is
+    # the import ALIAS where there is one, so resolve through the import map
+    # rather than against the service names; a `.New(` from a package that is
+    # not an imported AWS service finds nothing there and is ignored.
+    local_to_svc = {}  # package spelling in this file -> service short name
+    for m in _GO_IMPORT_ALIAS_RE.finditer(text):
+        alias, svc = m.group(1), m.group(2)
+        local_to_svc[alias or svc] = svc   # unaliased: package name == last segment
+
+    receiver_to_svc = {}  # local variable -> service short name
+    for m in _GO_CLIENT_BIND_RE.finditer(text):
+        var, pkg = m.group(1), m.group(2)
+        svc = local_to_svc.get(pkg)
+        if svc:
+            receiver_to_svc[var] = svc
+
+    # --- Phase 2: scan call sites ---
     for line_num, line in enumerate(text.splitlines(), 1):
         if _IMPORT_RE.match(line):
             continue
@@ -1359,10 +1482,38 @@ def parse_go_callsites(text, rel_path):
             op = m.group(1)
             if len(op) < 4 or op in _GENERIC_METHOD_NOISE:
                 continue
-            if sole:
+
+            # (a) Try receiver binding first.
+            prefix = line[:m.start()]
+            rm = _GO_RECEIVER_RE.search(prefix)
+            if rm and rm.group(1) in receiver_to_svc:
+                svc = receiver_to_svc[rm.group(1)]
                 detections.append(Detection(
-                    "api", _op_identifier(sole, op), sole, rel_path,
+                    "api", _op_identifier(svc, op), svc, rel_path,
+                    line_num, "sdk-callsite-go", "high"))
+                continue
+
+            # (b) Universe intersection (multi-import attribution).
+            if have_universe:
+                owners = _go_op_owners(op, uniq_services)
+                if not owners:
+                    # (c) Try normalised name.
+                    norm = _normalize_go_op(op)
+                    if norm:
+                        owners = _go_op_owners(norm, uniq_services)
+                        if owners:
+                            op = norm  # emit the base operation name
+                for svc, conf in owners:
+                    detections.append(Detection(
+                        "api", _op_identifier(svc, op), svc, rel_path,
+                        line_num, "sdk-callsite-go", conf))
+            elif single_import:
+                # Offline fallback: original sole-import behaviour.
+                detections.append(Detection(
+                    "api", _op_identifier(uniq_services[0], op),
+                    uniq_services[0], rel_path,
                     line_num, "sdk-callsite-go", "medium"))
+
     return detections
 
 
@@ -1704,7 +1855,7 @@ def parse_java(text, rel_path):
 _UNIVERSE = None
 _UNIVERSE_SID_NORM = None       # norm(serviceId) -> canonical serviceId
 _UNIVERSE_ALIAS = None          # norm(alias) -> canonical serviceId (unique only)
-_UNIVERSE_OPS = None            # canonical serviceId -> set(lowercased op names)
+_UNIVERSE_OPS = None            # canonical serviceId -> {lowercased op: real op}
 _UNIVERSE_PREFIX = None         # canonical serviceId -> endpointPrefix (CloudTrail style)
 _UNIVERSE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "aws-api-universe.json.gz")
@@ -1731,7 +1882,10 @@ def _load_universe():
         _UNIVERSE = {}
         return False
     _UNIVERSE_SID_NORM = {_uni_norm(sid): sid for sid in _UNIVERSE}
-    _UNIVERSE_OPS = {sid: {o.lower() for o in v.get("ops", [])}
+    # Lowercased name -> the operation's REAL spelling. Membership tests read the
+    # same as the old set-of-lowercased-names; the value is what lets grounding
+    # emit AWS's own casing instead of however the source happened to spell it.
+    _UNIVERSE_OPS = {sid: {o.lower(): o for o in v.get("ops", [])}
                      for sid, v in _UNIVERSE.items()}
     # SdkServiceId -> endpointPrefix (CloudTrail style). Older universe
     # files without the field yield "" (emit degrades to service-only).
@@ -1788,10 +1942,16 @@ def ground_detections(detections):
         elif d.axis == "api" and "+" in d.identifier:
             svc, op = d.identifier.split("+", 1)
             sid = resolve_service_id(svc)
-            if sid and op.lower() in _UNIVERSE_OPS.get(sid, ()):
+            real_op = _UNIVERSE_OPS.get(sid or "", {}).get(op.lower())
+            if sid and real_op:
                 d.service = sid
                 d.endpoint_prefix = _UNIVERSE_PREFIX.get(sid, "")
-                d.identifier = f"{sid.replace(' ', '')}+{op}"
+                # Emit AWS's spelling, not the source's. A wrapper interface may
+                # rename the method (machine-api-provider-aws declares
+                # DescribeDHCPOptions for EC2's DescribeDhcpOptions) and an IAM
+                # policy may use any casing; without this the same operation
+                # lands in the inventory twice under two spellings.
+                d.identifier = f"{sid.replace(' ', '')}+{real_op}"
                 kept.append(d)
             # else: not a real operation of a real service -> drop.
         elif d.axis == "cfn":
@@ -1808,6 +1968,34 @@ def ground_detections(detections):
 # --------------------------------------------------------------------------- #
 # File collection + dispatch.
 # --------------------------------------------------------------------------- #
+def _vendor_allowed(root, path):
+    """True when a directory inside a vendor/ tree is on the way down to, or
+    inside, a VENDOR_ALLOW_PATHS entry.
+
+    os.walk prunes one level at a time, so reaching a module nine levels deep
+    means keeping each directory along the way while still rejecting its
+    siblings — `vendor/github.com` must be entered, `vendor/github.com/aws` (the
+    bundled SDK) must not. Hence the two-way prefix test against the path below
+    the vendor segment: a candidate is kept when it is a prefix of an allowed
+    entry (still descending toward it) or an allowed entry is a prefix of it
+    (already inside). Everything else under vendor/ stays pruned.
+    """
+    if not VENDOR_ALLOW_PATHS:
+        return False
+    segs = os.path.relpath(path, root).split(os.sep)
+    if VENDOR_DIR not in segs:
+        return False
+    if any(seg.startswith(".") for seg in segs):
+        return False
+    # Module path below the LAST vendor/ segment ("" for the vendor dir itself,
+    # which is always entered so the walk can reach what is underneath).
+    sub_path = "/".join(segs[len(segs) - segs[::-1].index(VENDOR_DIR):])
+    if not sub_path:
+        return True
+    return any(allowed.startswith(sub_path) or sub_path.startswith(allowed)
+               for allowed in VENDOR_ALLOW_PATHS)
+
+
 def collect_files(root):
     """Walk the workspace, returning classified file paths (absolute).
 
@@ -1838,11 +2026,24 @@ def collect_files(root):
             except OSError:
                 pass
             return False
-        dirnames[:] = [
-            d for d in dirnames
-            if (d not in SKIP_DIRS
-                and not (d.startswith(".") and d not in (".",)))
-            or _leads_to_synth(dirpath, d)]
+        #   * a vendor/ subtree listed in VENDOR_ALLOW_PATHS — the component's
+        #     own AWS implementation, vendored. Anything under a vendor/ tree is
+        #     decided SOLELY by _vendor_allowed: the ordinary SKIP_DIRS test
+        #     looks at one directory NAME, so once the walk was let into
+        #     vendor/ it would happily descend into vendor/github.com/aws (the
+        #     whole bundled SDK) because no segment of that path is a skip name.
+        kept = []
+        for d in dirnames:
+            cand = os.path.join(dirpath, d)
+            if VENDOR_DIR in os.path.relpath(cand, root).split(os.sep):
+                if _vendor_allowed(root, cand):
+                    kept.append(d)
+                continue
+            if ((d not in SKIP_DIRS
+                 and not (d.startswith(".") and d not in (".",)))
+                    or _leads_to_synth(dirpath, d)):
+                kept.append(d)
+        dirnames[:] = kept
         # A path is "synth output" if ANY segment is cdk.out or a variant like
         # cdk.out.dev / cdk.out.sampleenv (a repo with multiple CDK apps synths
         # each to its own suffixed dir). Exact-match-only silently missed these
@@ -2017,6 +2218,7 @@ def detect(root, cloudtrail_path=None):
             all_dets += parse_iam_actions(text, rel(full))
         elif ext == ".go":
             all_dets += parse_go_callsites(text, rel(full))
+            all_dets += parse_iam_actions(text, rel(full))
         elif ext == ".java":
             all_dets += parse_java(text, rel(full))
             all_dets += parse_java_callsites(text, rel(full))
