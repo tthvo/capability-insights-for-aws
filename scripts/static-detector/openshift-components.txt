@@ -1,0 +1,44 @@
+# OpenShift-on-AWS scan manifest, read by scan-all.sh.
+#
+# Format: <application><TAB><repo directory name>
+# Blank lines and #-comments are ignored. The directory is resolved against the
+# repo root passed to scan-all.sh (default: $HOME/workspace). A component whose
+# directory is absent is reported and skipped, not treated as an error, so a
+# partial checkout still produces a usable rollup.
+#
+# No per-component arguments are needed. image-registry keeps its AWS code in a
+# vendored module, which detect.py reaches through VENDOR_ALLOW_PATHS rather
+# than through a flag here.
+#
+# Clone anything missing from github.com/openshift/<name>.
+
+# --- Install and infrastructure lifecycle ---
+installer	installer
+cluster-api-provider-aws	cluster-api-provider-aws
+machine-api-provider-aws	machine-api-provider-aws
+machine-api-operator	machine-api-operator
+cluster-capi-operator	cluster-capi-operator
+hive	hive
+hypershift	hypershift
+
+# --- Cloud provider integration ---
+cloud-provider-aws	cloud-provider-aws
+cluster-cloud-controller-manager-operator	cluster-cloud-controller-manager-operator
+cloud-credential-operator	cloud-credential-operator
+cloud-network-config-controller	cloud-network-config-controller
+
+# --- Networking and DNS ---
+cluster-ingress-operator	cluster-ingress-operator
+aws-load-balancer-operator	aws-load-balancer-operator
+external-dns-operator	external-dns-operator
+aws-vpce-operator	aws-vpce-operator
+
+# --- Storage ---
+cluster-storage-operator	cluster-storage-operator
+csi-operator	csi-operator
+aws-ebs-csi-driver	aws-ebs-csi-driver
+aws-efs-csi-driver	aws-efs-csi-driver
+
+# --- Registry ---
+cluster-image-registry-operator	cluster-image-registry-operator
+image-registry	image-registry

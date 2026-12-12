@@ -195,6 +195,13 @@ class Detection:
             "file": self.file,
             "line": self.line,
             "detectionMethod": self.method,
+            # Strongest evidence seen for this capability: dedupe keeps the
+            # highest-confidence detection as the survivor, so this reflects the
+            # best of all the locations listed below, not the first one found.
+            # Exported because an ambiguous Go call site (two imported services
+            # both owning the operation name) emits every owner at "low", and a
+            # consumer needs to be able to tell those from a bound-receiver call.
+            "confidence": self.confidence,
             # All distinct locations this capability was found at (populated by
             # dedupe). Shows true coverage across packages/files, not just the
             # first hit. Falls back to the single location pre-dedupe.
@@ -2296,10 +2303,10 @@ def to_csv(detections, path):
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["axis", "identifier", "service", "serviceEndpointPrefix",
-                    "file", "line", "detectionMethod"])
+                    "file", "line", "detectionMethod", "confidence"])
         for d in detections:
             w.writerow([d.axis, d.identifier, d.service, d.endpoint_prefix,
-                        d.file, d.line, d.method])
+                        d.file, d.line, d.method, d.confidence])
 
 
 def print_table(detections, files_summary):
@@ -2588,6 +2595,9 @@ def build_detections(detections, customer, application, scan_id, timestamp,
                 "runType": RUN_TYPE,
                 "axis": d.axis,
                 "name": _wire_name(d),
+                # NOTE: the payload is the artifact handed to AWS, so its shape
+                # is held fixed. Detector-local signal that AWS does not consume
+                # (notably `confidence`) belongs in the report JSON, not here.
                 "attributes": {
                     "detectionKind": d.method,
                 },

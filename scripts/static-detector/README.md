@@ -141,17 +141,103 @@ file to your AWS contact. Review it before you send it. It contains only the
 detected capability inventory, no source code and no file contents. Skip it with
 `--no-payload`.
 
+## Scanning OpenShift across many repos
+
+`detect.py` scans one repo. OpenShift's AWS surface is spread over ~21
+components, and the question we actually ask of it — *does this AWS region
+support everything OpenShift needs?* — is about the union across all of them.
+`scan-all.sh` covers that:
+
+```
+./scan-all.sh                       # scan $HOME/workspace into ./openshift-scan-<runid>
+./scan-all.sh -r ~/src -o /tmp/out  # explicit checkout root and output directory
+```
+
+It reads `openshift-components.txt` (a two-column `application<TAB>directory`
+manifest), runs `detect.py` per component, and merges the payloads with
+`combine-payloads.py`. A component that isn't cloned is reported and skipped, so
+a partial checkout still gives a usable rollup; the summary prints the
+`git clone` lines for whatever was missing. No component needs per-row
+arguments.
+
+A run leaves two kinds of file in the output directory:
+
+| File | For | Contents |
+|---|---|---|
+| `capabilities-payload-<runid>.json` (one per component) | AWS | Unchanged, exactly as a single-repo scan writes it. |
+| `capabilities-combined-<runid>.json` | AWS | Every component's records in one `{"detections": [...]}` document. |
+| `capabilities-report-<runid>.{json,md,html}` (one per component) | us | Per-component detail, including `confidence` and every `evidenceLocations` path. |
+| `capabilities-rollup-<runid>.json` | us | The deduplicated cross-component view. |
+
+The combined file is **a payload and nothing else** — same top-level shape, same
+record shape, same `schemaVersion`/`detectionSource`/`runType` as a single-repo
+payload, so whatever accepts a single-repo payload accepts it. Each record
+already carries its own
+`application`, `customer` and `scanId`, so provenance survives the merge without
+any schema change. `combine-payloads.py` validates every merged record against
+that shape and refuses to write a file that drifts from it.
+
+Everything that is ours — the component list, the deduplicated rollup and
+`confidence` — is written to the separate rollup file rather than added to the
+payload, because unexpected keys in an AWS-bound document are exactly what we
+don't want. The rollup deduplicates onto `(axis, service, name)`, lists the
+contributing `applications`, and carries the strongest confidence any component
+reached for that capability. That rollup is the thing to diff against a new
+region's service and API availability; send the payload alongside the
+per-component files if AWS wants the detail.
+
+The rollup answers "what does this actually use", so two things are tidied that
+the raw detections leave rough:
+
+- **Dependency-only services are separated out.** A service whose every
+  detection is `sdk-manifest` is in the module graph and never called. The AWS
+  SDK drags its whole credential-provider chain into every Go build, so SSO,
+  SSO OIDC and Signin otherwise appear across most components and would make a
+  region look unusable over services nothing calls. They move to
+  `rollup.indirect` with their evidence attached, rather than being dropped.
+  The test is the evidence, not the service: STS is just as much an auth
+  service and stays in `rollup.services`, because it has real call sites.
+- **Services known only from their operations are added back.** `detect.py`
+  derives a service row from a CFN type but not from an IAM action, so a
+  service seen only in `"Action": ["shield:CreateProtection"]` has operations
+  and no service row. Those rows are derived from the operations and marked
+  `derivedFrom`.
+
+Confidence is worth reading before treating an operation as required: the run
+prints how many operations never got past `low`, which is the review queue
+described under "Notes and limits".
+
+Everything is sorted, so two runs over the same checkouts differ only in
+timestamps and scan ids.
+
+You can also run the merge by itself over a directory of payloads:
+
+```
+./combine-payloads.py <dir-of-payloads>
+```
+
+**One gate this does not cover:** RHCOS AMI availability. In the standard AWS
+partition the installer copies an AMI from `us-east-1` into the target region on
+its own, so a new commercial region needs nothing here. **Other partitions must
+not rely on that** — GovCloud, China and isolated partitions cannot copy across
+the partition boundary, so the image has to be published in the partition
+before an install will work. Check that separately from the API inventory.
+
 ## Files
 
 | File | Purpose |
 |---|---|
 | `detect.py` | The whole tool. |
 | `aws-api-universe.json.gz` | AWS service/operation data for grounding. Keep it next to `detect.py`. |
+| `openshift-components.txt` | Which OpenShift repos to scan, for `scan-all.sh`. |
+| `scan-all.sh` | Scan every component in the manifest, then merge. |
+| `combine-payloads.py` | Merge per-component payloads into one payload for AWS, plus a rollup for us. |
 
 ## Notes and limits
 
 - Feature-level detection (like "Lambda SnapStart") is out of scope. That needs semantic reasoning about config.
 - Test code is scanned and is not distinguished from production code. This is deliberate, but it means a component can look like it uses an API that only its test harness touches — the OpenShift ingress operator's EC2 operations all come from `test/e2e/`, not from the operator. Check the `evidenceLocations` paths before concluding a component really needs an operation.
 - IAM actions are read wherever they appear, including inside comments. A commented-out policy document still reports its actions, which is usually what you want (it documents required permissions) but is not evidence of a call site.
+- A Go call whose receiver can't be bound to a client is attributed by operation name, so when a file imports two services that both own that name, the operation is reported for **both** at low confidence. It happens where the services are near-identical in shape — ELB/ELBv2, ECR/ECR PUBLIC, EFS/S3Files — and across the 21 OpenShift components it affects 17 call sites, leaving 11 of 523 operations that no component ever attributed better than a guess. One side of such a pair is wrong; the `evidenceLocations` path in that component's report JSON tells you which. The rollup carries the strongest confidence per capability, so filtering it to `low` gives you exactly that review queue.
 - CDK source works without `cdk synth`: L1 constructs resolve to exact CFN types and config gets pulled out, with enum/builder expressions kept verbatim. Synth is optional and just gives you cleaner resolved values (`t3.micro` instead of the enum). When both source and synth are present, the tool unions them.
 - It reads code statically, so it reports what the code can use, not a trace of what actually ran. For that, feed it CloudTrail logs.
