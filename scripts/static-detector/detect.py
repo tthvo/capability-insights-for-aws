@@ -42,6 +42,21 @@ SKIP_DIRS = {
     ".idea", ".vscode",
 }
 
+# Directories whose IaC is illustrative rather than deployed: documentation
+# snippets and example stacks. They describe infrastructure the project writes
+# ABOUT, frequently in somebody else's account — the upstream Cluster API
+# Provider AWS book carries a terraform file that builds the SIG's public AMI
+# index under a Heptio profile, which says nothing about what the component
+# provisions for a cluster. Counting it invents services the component never
+# calls (CloudFront, CloudWatch and Lambda, in that one case).
+#
+# Deliberately scoped to the IaC axes. These directories are NOT pruned from
+# the walk: source files under them still yield SDK call sites and IAM actions,
+# which is the intended treatment of test and tooling code.
+DOC_IAC_DIRS = {
+    "docs", "doc", "examples", "example", "demo", "demos",
+}
+
 # cdk.out is NOT skipped — synthesized templates there are our highest-fidelity
 # CFN source. It is walked explicitly (see collect_files).
 SYNTH_DIR = "cdk.out"
@@ -292,7 +307,7 @@ def parse_terraform(text, rel_path):
                 # Unmapped tf type — still a service signal via the provider
                 # segment (aws_dynamodb_table -> dynamodb). Medium confidence:
                 # we know the service, not the exact CFN type.
-                seg = tf_type[len("aws_"):].split("_", 1)[0]
+                seg = _tf_service_segment(tf_type)
                 detections.append(Detection(
                     "service", _tf_service_display(seg), seg,
                     rel_path, line_num, "iac-terraform", "medium"))
@@ -1025,6 +1040,23 @@ def _tf_service_display(seg):
     return seg
 
 
+def _tf_service_segment(tf_type):
+    """AWS service segment for an unmapped terraform resource type.
+
+    Normally the first segment after "aws_", overridden for the families
+    Terraform files under a prefix that is not their service; see
+    TF_SERVICE_OVERRIDES. Longest matching prefix wins.
+    """
+    match = ""
+    service = None
+    for prefix, svc in TF_SERVICE_OVERRIDES.items():
+        if tf_type.startswith(prefix) and len(prefix) > len(match):
+            match, service = prefix, svc
+    if service is not None:
+        return service
+    return tf_type[len("aws_"):].split("_", 1)[0]
+
+
 # A pragmatic, extensible Terraform->CFN map for the common resource types.
 # NOT exhaustive — unmapped types still yield a service-level signal. This is
 # a curated Terraform-type -> CFN-type table; extend as new types are needed.
@@ -1060,6 +1092,19 @@ TF_TO_CFN = {
     "aws_vpc": "AWS::EC2::VPC",
     "aws_instance": "AWS::EC2::Instance",
     "aws_eks_cluster": "AWS::EKS::Cluster",
+}
+
+
+# Terraform resource prefixes whose leading segment is NOT the AWS service.
+# The fallback in parse_terraform takes the first segment after "aws_"
+# (aws_dynamodb_table -> dynamodb), which holds almost everywhere. Terraform
+# files the EventBridge and CloudWatch Logs resources under an aws_cloudwatch_*
+# prefix even though both are services distinct from CloudWatch metrics
+# (events / logs vs monitoring), so the fallback misattributes them. Longest
+# matching prefix wins, letting a specific entry override a broader one.
+TF_SERVICE_OVERRIDES = {
+    "aws_cloudwatch_event_": "events",   # EventBridge
+    "aws_cloudwatch_log_": "logs",       # CloudWatch Logs
 }
 
 
@@ -2058,6 +2103,11 @@ def collect_files(root):
         segs = dirpath.split(os.sep)
         in_synth = any(s == SYNTH_DIR or s.startswith(SYNTH_DIR + ".")
                        for s in segs)
+        # Templates under docs/ or examples/ illustrate infrastructure instead
+        # of declaring the component's own; keep them out of the IaC axes while
+        # leaving source files in this subtree to the ordinary scanners.
+        doc_iac = any(s.lower() in DOC_IAC_DIRS
+                      for s in os.path.relpath(dirpath, root).split(os.sep))
         for fn in filenames:
             full = os.path.join(dirpath, fn)
             if os.path.abspath(full) in _SELF_FILES:
@@ -2072,19 +2122,24 @@ def collect_files(root):
                     out["cfn_synth"].append(full)
                 continue
             if fn in CFN_SAM_NAMES:
-                out["cfn_sam"].append(full)
+                bucket = "cfn_sam"
             elif fn in MANIFEST_NAMES:
-                out["manifests"].append(full)
+                bucket = "manifests"
             elif ext == ".tf":
-                out["terraform"].append(full)
+                bucket = "terraform"
             elif fn.endswith(".tfvars") or fn.endswith(".tfvars.json"):
-                out["tfvars"].append(full)
+                bucket = "tfvars"
             elif ext in SOURCE_EXT:
-                out["sources"].append(full)
+                bucket = "sources"
             elif ext in (".yaml", ".yml", ".json"):
                 # Could be a hand-written CFN template not named template.*;
                 # cheap content probe added at read time.
-                out["cfn_sam"].append(full)
+                bucket = "cfn_sam"
+            else:
+                continue
+            if doc_iac and bucket in ("cfn_sam", "terraform", "tfvars"):
+                continue
+            out[bucket].append(full)
     for k in out:
         out[k].sort()
     return out
