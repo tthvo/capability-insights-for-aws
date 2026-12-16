@@ -86,6 +86,30 @@ def load_confidence(out_dir, run_id):
     return out
 
 
+def load_out_of_scope(out_dir, run_id, application):
+    """One component's out-of-scope detections, tagged with its application.
+
+    detect.py keeps these out of the payload (OUT_OF_SCOPE_SERVICES there), so
+    the report JSON beside it is the only place they survive. Returns [] when
+    the report is missing (a --no-report run) or predates the key, which just
+    leaves the bucket empty rather than failing the merge.
+    """
+    path = os.path.join(out_dir, f"capabilities-report-{run_id}.json")
+    if not os.path.isfile(path):
+        return []
+    try:
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+    except ValueError:
+        return []
+    out = []
+    for rec in doc.get("outOfScope", []):
+        rec = dict(rec)
+        rec["application"] = application
+        out.append(rec)
+    return out
+
+
 def load_payloads(out_dir):
     """Every payload in the directory, as (filename, records). Raises on a file
     that is not readable JSON -- a silently dropped component would understate
@@ -115,7 +139,7 @@ CONF_RANK = {"high": 3, "medium": 2, "low": 1}
 MANIFEST_ONLY_KINDS = frozenset(("sdk-manifest",))
 
 
-def build_rollup(detections, confidence=None):
+def build_rollup(detections, confidence=None, out_of_scope=()):
     """Deduplicate detections onto (axis, service, name), tracking which
     applications contributed each one and the strongest confidence any of them
     reported.
@@ -162,7 +186,8 @@ def build_rollup(detections, confidence=None):
         if kind:
             entry["_kinds"].add(kind)
 
-    rollup = {"services": [], "apis": [], "cfn": [], "indirect": []}
+    rollup = {"services": [], "apis": [], "cfn": [], "indirect": [],
+              "outOfScope": []}
     axis_to_key = {"service": "services", "api": "apis", "cfn": "cfn"}
     for (axis, _service, _name), entry in buckets.items():
         bucket = axis_to_key.get(axis)
@@ -198,6 +223,44 @@ def build_rollup(detections, confidence=None):
                 continue
         rollup[bucket].append(item)
 
+    # Out of scope: detect.py keeps these out of the payload entirely (see
+    # OUT_OF_SCOPE_SERVICES there), so they arrive from the per-component
+    # report JSONs instead. Deduplicated onto the same key as everything else
+    # so the bucket reads like the others, and carried here rather than
+    # dropped so a new call site in a component with no business touching the
+    # service still surfaces for review.
+    oos = {}
+    for rec in out_of_scope or ():
+        axis = rec.get("axis", "")
+        service = rec.get("service", "")
+        name = _wire_name(axis, rec.get("identifier", ""), service)
+        entry = oos.get((axis, service, name))
+        if entry is None:
+            entry = oos[(axis, service, name)] = {
+                "service": service,
+                "name": name,
+                "applications": set(),
+                "confidence": rec.get("confidence", ""),
+                "axis": axis,
+                "reason": rec.get("reason", ""),
+            }
+            if rec.get("serviceEndpointPrefix"):
+                entry["serviceEndpointPrefix"] = rec["serviceEndpointPrefix"]
+            if axis == "api":
+                entry["identifier"] = rec.get("identifier", "")
+        if rec.get("application"):
+            entry["applications"].add(rec["application"])
+        if CONF_RANK.get(rec.get("confidence", ""), 0) > \
+                CONF_RANK.get(entry["confidence"], 0):
+            entry["confidence"] = rec["confidence"]
+    for entry in oos.values():
+        entry["applications"] = sorted(entry["applications"])
+        if not entry["confidence"]:
+            entry.pop("confidence")
+        if axis_to_key.get(entry["axis"]) == "services":
+            entry.pop("name", None)
+        rollup["outOfScope"].append(entry)
+
     # A service can reach the api axis without ever getting a service-axis
     # detection: detect.py derives service rows from CFN types but not from IAM
     # actions, so a service known only from `"Action": ["shield:CreateProtection"]`
@@ -205,7 +268,8 @@ def build_rollup(detections, confidence=None):
     # "which services must the region have", so derive the missing rows from the
     # operations rather than let them fall out of the list.
     listed = {s["service"] for s in rollup["services"]} | \
-             {s["service"] for s in rollup["indirect"]}
+             {s["service"] for s in rollup["indirect"]} | \
+             {s["service"] for s in rollup["outOfScope"]}
     derived = {}
     for axis_key in ("apis", "cfn"):
         for item in rollup[axis_key]:
@@ -225,7 +289,10 @@ def build_rollup(detections, confidence=None):
         rollup["services"].append(row)
 
     for bucket in rollup.values():
-        bucket.sort(key=lambda i: (i["service"], i.get("name", "")))
+        # `axis` is in the key for outOfScope, which is the one bucket holding
+        # more than one axis; everywhere else it is constant and changes nothing.
+        bucket.sort(key=lambda i: (i["service"], i.get("axis", ""),
+                                   i.get("name", "")))
     return rollup
 
 
@@ -336,7 +403,16 @@ def main(argv):
             if CONF_RANK.get(conf, 0) > CONF_RANK.get(conf_map.get(key, ""), 0):
                 conf_map[key] = conf
 
-    rollup = build_rollup(detections, conf_map)
+    # Out of scope comes from the reports, not the payloads: detect.py already
+    # kept these out of the payload, which is the point of the exercise.
+    oos_records = []
+    for _name, run_id_, records in payloads:
+        apps = sorted({r.get("application", "") for r in records
+                       if r.get("application")})
+        oos_records.extend(
+            load_out_of_scope(args.out_dir, run_id_, apps[0] if apps else ""))
+
+    rollup = build_rollup(detections, conf_map, oos_records)
 
     customers = {r.get("customer", "") for r in detections if r.get("customer")}
     customer = args.customer or (sorted(customers)[0] if customers else "")
@@ -394,6 +470,13 @@ def main(argv):
         print(f"  dependency only: {len(rollup['indirect'])} services are in the "
               f"module graph but never called, so they are listed under "
               f"rollup.indirect and not counted above ({names})")
+    if rollup["outOfScope"]:
+        names = ", ".join(sorted({i["service"] for i in rollup["outOfScope"]}))
+        print(f"  out of scope:    {len(rollup['outOfScope'])} capabilities "
+              f"come from upstream code paths OpenShift does not ship or "
+              f"enable ({names}); detect.py kept them out of the payloads, "
+              f"and they are listed with their reason and evidence under "
+              f"rollup.outOfScope")
     if low:
         print(f"  low confidence:  {len(low)} API operations were never "
               f"attributed better than a guess between co-imported services; "

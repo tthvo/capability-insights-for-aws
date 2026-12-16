@@ -81,6 +81,78 @@ VENDOR_ALLOW_PATHS = (
     "github.com/distribution/distribution/v3/registry/storage/driver",
 )
 
+# Services whose AWS surface is real in a component's source but is not
+# OpenShift's, so a region does not need them to run OpenShift. Keyed on the
+# CloudTrail-style endpoint prefix, which is stable across botocore's
+# display-name churn, with the SdkServiceId as a fallback.
+#
+# This is a scope judgment, not a detection fix: the detector is right that the
+# code is there. These components are forks of upstream projects that carry AWS
+# surface OpenShift never takes, and counting it would gate a region on a
+# service no OpenShift cluster ever calls.
+#
+# Matching detections are kept out of the results payload and out of the report
+# tables, and listed instead under `outOfScope` in the report JSON with their
+# evidence, so nothing is silently filtered away: a NEW call site in a
+# component that has no business touching the service still shows up there for
+# review.
+#
+# Keep the bar high. An entry belongs here only when the surface comes from a
+# code path OpenShift demonstrably does not ship or enable, and the reason has
+# to name that path so the next rebase can be re-checked against it.
+OUT_OF_SCOPE_SERVICES = {
+    "eks": {
+        "service": "EKS",
+        "reason": (
+            "openshift/cluster-api-provider-aws is a fork of the upstream SIG "
+            "project, which also provisions EKS clusters "
+            "(AWSManagedControlPlane, the EKS feature gate, clusterawsadm's "
+            "EKS IAM policies). OpenShift ships the fork for machine "
+            "management only and never takes that path -- "
+            "cluster-capi-operator rejects the EKS-specific spec fields "
+            "outright via its unsupported-aws-spec-fields admission policy. "
+            "The other hits are EKS Pod Identity calls in "
+            "aws-efs-csi-driver's test/e2e/cluster_tag_test.go, which is the "
+            "upstream e2e suite and not the driver, and the installer's "
+            "cluster-api/providers/aws/go.mod, which is the same fork "
+            "arriving as a dependency. No OpenShift cluster calls EKS, so a "
+            "region needs no EKS to run OpenShift."
+        ),
+    },
+}
+
+
+def out_of_scope_reason(service, endpoint_prefix=""):
+    """Why this service is out of scope for OpenShift, or "" if it is in scope."""
+    entry = OUT_OF_SCOPE_SERVICES.get(endpoint_prefix or "")
+    if entry is None:
+        for candidate in OUT_OF_SCOPE_SERVICES.values():
+            if service and candidate["service"] == service:
+                entry = candidate
+                break
+    return entry["reason"] if entry else ""
+
+
+def partition_out_of_scope(detections):
+    """Split detections into (in_scope, out_of_scope), both Detection lists."""
+    in_scope, out_of_scope = [], []
+    for d in detections:
+        (out_of_scope if out_of_scope_reason(d.service, d.endpoint_prefix)
+         else in_scope).append(d)
+    return in_scope, out_of_scope
+
+
+def out_of_scope_rows(detections):
+    """Report-JSON rows for out-of-scope detections, each with its `reason`, so
+    the file explains itself without a reader coming back here."""
+    rows = []
+    for d in detections:
+        row = d.to_dict()
+        row["reason"] = out_of_scope_reason(d.service, d.endpoint_prefix)
+        rows.append(row)
+    return rows
+
+
 # The detector's own source and bundled data. When a user scans the folder the
 # detector lives in (e.g. a demo run from inside the repo), its example strings
 # (`boto3.client("dynamodb")` in parser patterns) would be misread as real
@@ -2428,7 +2500,8 @@ def _format_attributes(det):
     return "; ".join(parts)
 
 
-def render_markdown(detections, files_summary, target_path, run_id):
+def render_markdown(detections, files_summary, target_path, run_id,
+                    out_of_scope=()):
     """Render the detection report as Markdown — a deterministic inventory of the
     services / CFN resource types / API operations the code uses."""
     by_axis = _group_by_axis(detections)
@@ -2468,10 +2541,28 @@ def render_markdown(detections, files_summary, target_path, run_id):
                 lines.append(f"| `{d.identifier}` | {d.service or '—'} | "
                              f"{d.method} | `{d.evidence()}` |")
         lines.append("")
+    if out_of_scope:
+        lines.append(f"## Out of scope for OpenShift ({len(out_of_scope)})")
+        lines.append("")
+        lines.append("Detected in the source but excluded from the counts above "
+                     "and from the results payload. See `OUT_OF_SCOPE_SERVICES` "
+                     "in `detect.py`.")
+        lines.append("")
+        for reason in sorted({out_of_scope_reason(d.service, d.endpoint_prefix)
+                              for d in out_of_scope}):
+            lines.append(f"> {reason}")
+            lines.append("")
+        lines.append("| Identifier | Service | Detected via | Evidence |")
+        lines.append("|---|---|---|---|")
+        for d in out_of_scope:
+            lines.append(f"| `{d.identifier}` | {d.service or '—'} | "
+                         f"{d.method} | `{d.evidence()}` |")
+        lines.append("")
     return "\n".join(lines) + "\n"
 
 
-def render_html(detections, files_summary, target_path, run_id):
+def render_html(detections, files_summary, target_path, run_id,
+                out_of_scope=()):
     """Render the detection report as a self-contained, styled HTML page (no
     external CSS/JS)."""
     import html as _html
@@ -2545,13 +2636,43 @@ def render_html(detections, files_summary, target_path, run_id):
                     f"<td>{esc(d.method)}</td>"
                     f"<td><code>{esc(d.evidence())}</code></td></tr>")
         parts.append("</tbody></table>")
+
+    if out_of_scope:
+        parts.append(f"<h2>Out of scope for OpenShift ({len(out_of_scope)})</h2>")
+        parts.append('<div class="note">Detected in the source but excluded '
+                     'from the counts above and from the results payload, '
+                     'because the AWS surface belongs to upstream code paths '
+                     'OpenShift does not ship or enable. See '
+                     '<code>OUT_OF_SCOPE_SERVICES</code> in '
+                     '<code>detect.py</code>.'
+                     + "".join(
+                         f"<p>{esc(r)}</p>" for r in sorted(
+                             {out_of_scope_reason(d.service, d.endpoint_prefix)
+                              for d in out_of_scope}))
+                     + '</div>')
+        parts.append("<table><thead><tr><th>Identifier</th><th>Service</th>"
+                     "<th>Detected via</th><th>Evidence</th>"
+                     "</tr></thead><tbody>")
+        for d in out_of_scope:
+            parts.append(
+                f"<tr><td><code>{esc(d.identifier)}</code></td>"
+                f"<td>{esc(d.service or '—')}</td>"
+                f"<td>{esc(d.method)}</td>"
+                f"<td><code>{esc(d.evidence())}</code></td></tr>")
+        parts.append("</tbody></table>")
+
     parts.append("</body></html>")
     return "\n".join(parts) + "\n"
 
 
-def write_reports(detections, files_summary, target_path, out_dir, run_id):
+def write_reports(detections, files_summary, target_path, out_dir, run_id,
+                  out_of_scope=()):
     """Write <out_dir>/capabilities-report-<run_id>.{md,html,json}. Returns the
-    dict of written paths."""
+    dict of written paths.
+
+    `out_of_scope` holds the detections OUT_OF_SCOPE_SERVICES kept out of the
+    payload. They are reported here, and only here, so the evidence stays
+    reviewable: the report is ours, the payload is the one that goes to AWS."""
     base = f"capabilities-report-{run_id}"
     paths = {
         "md": os.path.join(out_dir, base + ".md"),
@@ -2559,16 +2680,23 @@ def write_reports(detections, files_summary, target_path, out_dir, run_id):
         "json": os.path.join(out_dir, base + ".json"),
     }
     with open(paths["md"], "w") as f:
-        f.write(render_markdown(detections, files_summary, target_path, run_id))
+        f.write(render_markdown(detections, files_summary, target_path, run_id,
+                                out_of_scope))
     with open(paths["html"], "w") as f:
-        f.write(render_html(detections, files_summary, target_path, run_id))
+        f.write(render_html(detections, files_summary, target_path, run_id,
+                            out_of_scope))
     with open(paths["json"], "w") as f:
-        json.dump({
+        doc = {
             "runId": run_id,
             "target": target_path,
             "filesSummary": files_summary,
             "detections": [d.to_dict() for d in detections],
-        }, f, indent=2)
+        }
+        if out_of_scope:
+            # Full evidenceLocations, unlike the truncated report tables: this
+            # is the file you read to re-check an entry after a rebase.
+            doc["outOfScope"] = out_of_scope_rows(out_of_scope)
+        json.dump(doc, f, indent=2)
     return paths
 
 
@@ -2912,6 +3040,14 @@ def main(argv):
     detections, raw_count, files_summary = detect(
         scan_root, cloudtrail_path=args.cloudtrail)
 
+    # Drop what OpenShift does not use before anything is counted, printed or
+    # written. The payload is the artifact AWS reads, so the exclusion has to
+    # happen here rather than downstream -- otherwise the payload and the
+    # rollup built from it would disagree about what OpenShift needs. The
+    # excluded detections are not lost: write_reports puts them, with their
+    # reason and evidence, under `outOfScope` in the report JSON.
+    detections, out_of_scope = partition_out_of_scope(detections)
+
     if args.csv:
         to_csv(detections, args.csv)
         print(f"Wrote {len(detections)} detections to {args.csv}", file=sys.stderr)
@@ -2923,6 +3059,13 @@ def main(argv):
     if not args.quiet:
         print_table(detections, files_summary)
 
+    if out_of_scope:
+        names = ", ".join(sorted({d.service for d in out_of_scope if d.service}))
+        print(f"\nOut of scope for OpenShift: {len(out_of_scope)} detection(s) "
+              f"excluded ({names}). They are in the report JSON under "
+              f"`outOfScope` with their reason and evidence, and are not in "
+              f"the payload.")
+
     run_id = _run_id()
     out_dir = os.path.abspath(args.out_dir)
     os.makedirs(out_dir, exist_ok=True)
@@ -2931,7 +3074,7 @@ def main(argv):
         target_label = (f"cloudtrail:{args.cloudtrail}" if cloudtrail_only
                         else os.path.abspath(args.path))
         paths = write_reports(detections, files_summary,
-                              target_label, out_dir, run_id)
+                              target_label, out_dir, run_id, out_of_scope)
         print(f"\nReport written:")
         print(f"  HTML: {paths['html']}")
         print(f"  MD:   {paths['md']}")

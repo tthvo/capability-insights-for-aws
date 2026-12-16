@@ -8,6 +8,12 @@ Static and offline. No AWS credentials, no network calls, nothing deployed. It
 reads files and writes a report. One Python file plus one data file, nothing to
 install.
 
+Tuned for OpenShift. The detection engine is generic, but the scope judgments
+are not: `detect.py` excludes AWS surface that OpenShift's component forks
+carry but never use (see "What it leaves out as not OpenShift's"), and the
+scripts around it know the OpenShift component list. Point it at a non-OpenShift
+repo and the detection still works — just read those exclusions first.
+
 ## Setup
 
 Two files in a folder, that's the whole install:
@@ -77,6 +83,32 @@ how it was found (`detectionMethod`).
 - IaC under a documentation or example directory (`DOC_IAC_DIRS` in `detect.py`: `docs/`, `examples/`, `demo/` and singular variants) is **not** read as infrastructure. Those templates illustrate something rather than declaring what the component deploys, often in an account that isn't the customer's — the upstream Cluster API Provider AWS book ships a terraform file that builds the SIG's public AMI index under a Heptio profile, and counting it added CloudFront, CloudWatch and Lambda to a component that calls none of them. The exclusion covers the CFN and Terraform axes only: source files in those directories are still scanned for SDK call sites and IAM actions, the same as test and tooling code.
 - Vendored Go code (`vendor/`) is skipped, with one exception: the module paths listed in `VENDOR_ALLOW_PATHS` in `detect.py`. Add an entry only when the vendored module *is* the component's own AWS implementation rather than a dependency it happens to ship — the OpenShift image registry is the motivating case, as its entire S3 driver lives under `vendor/`. Keep entries narrow. The full AWS SDK is vendored too, and a prefix broad enough to reach it reports every service and operation AWS has.
 
+### What it leaves out as not OpenShift's
+
+Several components are forks of upstream projects that carry AWS surface
+OpenShift never takes. Those detections are real — the code is there — but
+counting them would gate a region on a service no OpenShift cluster ever calls,
+which is the opposite of the question this tool answers. `detect.py` keeps them
+out of the counts, out of the report tables and **out of the results payload**,
+and lists them instead under `outOfScope` in the report JSON with their full
+evidence and the reason they were excluded. Nothing is silently dropped: a new
+call site in a component that has no business touching the service still shows
+up there for review, and `combine-payloads.py` surfaces the same set in
+`rollup.outOfScope`.
+
+The list is `OUT_OF_SCOPE_SERVICES` in `detect.py`, keyed by the service's
+endpoint prefix. Today it holds one entry:
+
+| Service | Why | Scale |
+|---|---|---|
+| EKS | `cluster-api-provider-aws` is a fork of the upstream SIG project, which also provisions EKS clusters (`AWSManagedControlPlane`, the `EKS` feature gate, `clusterawsadm`'s EKS IAM policies). OpenShift ships the fork for machine management only and never takes that path — `cluster-capi-operator` rejects the EKS-specific spec fields outright in its `unsupported-aws-spec-fields` admission policy. The other hits are EKS Pod Identity calls in `aws-efs-csi-driver`'s `test/e2e/cluster_tag_test.go` (the upstream e2e suite rather than the driver), and the `installer`'s `cluster-api/providers/aws/go.mod`, which is the same fork arriving as a dependency. | 44 capabilities across 3 components (49 raw detections) |
+
+Keep the bar high when adding one. An entry belongs here only when the surface
+comes from a code path OpenShift demonstrably does not ship or enable, and the
+reason has to name that path, so the next rebase can be re-checked against it
+rather than taken on trust. "We probably don't use it" is not enough — that is
+what `confidence` and `evidenceLocations` are for.
+
 ### Config it pulls out
 
 It doesn't just tell you a resource exists, it tells you how it's configured.
@@ -127,7 +159,7 @@ Goes to the current directory unless you pass `--out-dir`:
 ```
 capabilities-report-<runid>.html    # styled, self-contained, open in a browser
 capabilities-report-<runid>.md      # markdown
-capabilities-report-<runid>.json    # machine-readable detections
+capabilities-report-<runid>.json    # machine-readable detections (+ outOfScope)
 capabilities-payload-<runid>.json   # structured results to share
 ```
 
@@ -168,7 +200,7 @@ A run leaves two kinds of file in the output directory:
 | `capabilities-payload-<runid>.json` (one per component) | AWS | Unchanged, exactly as a single-repo scan writes it. |
 | `capabilities-combined-<runid>.json` | AWS | Every component's records in one `{"detections": [...]}` document. |
 | `capabilities-report-<runid>.{json,md,html}` (one per component) | us | Per-component detail, including `confidence` and every `evidenceLocations` path. |
-| `capabilities-rollup-<runid>.json` | us | The deduplicated cross-component view. |
+| `capabilities-rollup-<runid>.json` | us | The deduplicated cross-component view, including `outOfScope`. |
 
 The combined file is **a payload and nothing else** — same top-level shape, same
 record shape, same `schemaVersion`/`detectionSource`/`runType` as a single-repo
@@ -187,8 +219,13 @@ reached for that capability. That rollup is the thing to diff against a new
 region's service and API availability; send the payload alongside the
 per-component files if AWS wants the detail.
 
-The rollup answers "what does this actually use", so two things are tidied that
-the raw detections leave rough:
+`rollup.outOfScope` carries whatever `OUT_OF_SCOPE_SERVICES` excluded, read
+back from the per-component report JSONs (the payloads no longer contain it),
+deduplicated the same way and with the reason attached — see "What it leaves
+out as not OpenShift's" above.
+
+The rollup answers "what does this actually use", so two more things are tidied
+that the raw detections leave rough:
 
 - **Dependency-only services are separated out.** A service whose every
   detection is `sdk-manifest` is in the module graph and never called. The AWS
