@@ -105,7 +105,10 @@ printf '\n%d scanned, %d skipped, %d failed\n' "${scanned}" "${skipped}" "${fail
 
 if [ "${#MISSING[@]}" -gt 0 ]; then
     printf '\nNot cloned (get them with):\n'
-    printf '  git -C %s clone https://github.com/openshift/%s\n' "${REPO_ROOT}" "${MISSING[@]}"
+    for dir in "${MISSING[@]}"; do
+        printf '  git -C %s clone https://github.com/openshift/%s\n' \
+            "${REPO_ROOT}" "${dir}"
+    done
 fi
 
 if [ "${scanned}" -eq 0 ]; then
